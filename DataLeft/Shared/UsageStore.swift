@@ -15,6 +15,10 @@ struct UsageSnapshot: Equatable, Sendable {
     var fractionLeft: Double
     var fractionUsed: Double
     var lastUpdated: Date
+    /// Learned Revolut rate (1 = counting 1:1).
+    var rateScale: Double
+    /// Bytes counted since the first calibration of this plan (nil = not calibrated yet).
+    var countedSinceRateBase: Int64?
     var level: UsageLevel { UsageLevel(fractionLeft: fractionLeft) }
 
     init(state: UsageState, now: Date) {
@@ -25,6 +29,8 @@ struct UsageSnapshot: Equatable, Sendable {
         fractionLeft = state.fractionLeft
         fractionUsed = state.fractionUsed
         lastUpdated = state.lastUpdated ?? now
+        rateScale = state.rateScale
+        countedSinceRateBase = state.rateBase.map { state.accumulatedBytes - $0.countedBytes }
     }
 
     /// Sample data for widget previews / gallery.
@@ -47,7 +53,12 @@ final class UsageStore: @unchecked Sendable {   // UserDefaults is thread-safe
         static let lastRawCounters = "lastRawCounters"     // per-counter values used for deltas
         static let lastBootTime = "lastBootTime"
         static let lastUpdated = "lastUpdated"
-        static let calibrationOffset = "calibrationOffset"
+        static let calibrationOffset = "calibrationOffset"   // v1 only: migrated on load
+        static let anchorCountedBytes = "anchorCountedBytes"
+        static let anchorBilledBytes = "anchorBilledBytes"
+        static let rateScale = "rateScale"
+        static let rateBaseCounted = "rateBaseCounted"
+        static let rateBaseBilled = "rateBaseBilled"
         static let notifiedThresholds = "notifiedThresholds"
     }
 
@@ -70,7 +81,22 @@ final class UsageStore: @unchecked Sendable {   // UserDefaults is thread-safe
         state.lastCounters = raw.compactMapValues { UInt32(exactly: $0) }
         state.lastBootTime = defaults.double(forKey: Key.lastBootTime)
         state.lastUpdated = defaults.object(forKey: Key.lastUpdated) as? Date
-        state.calibrationOffset = Int64(defaults.integer(forKey: Key.calibrationOffset))
+        if defaults.object(forKey: Key.anchorBilledBytes) != nil {
+            state.anchorCountedBytes = Int64(defaults.integer(forKey: Key.anchorCountedBytes))
+            state.anchorBilledBytes = Int64(defaults.integer(forKey: Key.anchorBilledBytes))
+        } else {
+            // v1 stored left = plan − used − offset, which is the same as an anchor at
+            // (counted 0, billed offset) with a 1:1 rate.
+            state.anchorBilledBytes = Int64(defaults.integer(forKey: Key.calibrationOffset))
+        }
+        if let rate = defaults.object(forKey: Key.rateScale) as? Double,
+           UsageState.rateRange.contains(rate) {
+            state.rateScale = rate
+        }
+        if defaults.object(forKey: Key.rateBaseBilled) != nil {
+            state.rateBase = .init(countedBytes: Int64(defaults.integer(forKey: Key.rateBaseCounted)),
+                                   billedBytes: Int64(defaults.integer(forKey: Key.rateBaseBilled)))
+        }
         state.notifiedThresholds = Set(defaults.array(forKey: Key.notifiedThresholds) as? [Int] ?? [])
         return state
     }
@@ -83,7 +109,17 @@ final class UsageStore: @unchecked Sendable {   // UserDefaults is thread-safe
         defaults.set(state.lastCounters.mapValues { Int($0) }, forKey: Key.lastRawCounters)
         defaults.set(state.lastBootTime, forKey: Key.lastBootTime)
         defaults.set(state.lastUpdated, forKey: Key.lastUpdated)
-        defaults.set(Int(state.calibrationOffset), forKey: Key.calibrationOffset)
+        defaults.removeObject(forKey: Key.calibrationOffset)
+        defaults.set(Int(state.anchorCountedBytes), forKey: Key.anchorCountedBytes)
+        defaults.set(Int(state.anchorBilledBytes), forKey: Key.anchorBilledBytes)
+        defaults.set(state.rateScale, forKey: Key.rateScale)
+        if let base = state.rateBase {
+            defaults.set(Int(base.countedBytes), forKey: Key.rateBaseCounted)
+            defaults.set(Int(base.billedBytes), forKey: Key.rateBaseBilled)
+        } else {
+            defaults.removeObject(forKey: Key.rateBaseCounted)
+            defaults.removeObject(forKey: Key.rateBaseBilled)
+        }
         defaults.set(Array(state.notifiedThresholds).sorted(), forKey: Key.notifiedThresholds)
     }
 
@@ -111,6 +147,15 @@ final class UsageStore: @unchecked Sendable {   // UserDefaults is thread-safe
         var state = load()
         state.advance(with: reading, at: now)
         state.calibrate(remainingBytes: remainingBytes)
+        finish(&state, now: now)
+        return UsageSnapshot(state: state, now: now)
+    }
+
+    @discardableResult
+    func resetRate(reading: CounterReading = CellularCounter.read(), now: Date = .now) -> UsageSnapshot {
+        var state = load()
+        state.advance(with: reading, at: now)
+        state.resetRate()
         finish(&state, now: now)
         return UsageSnapshot(state: state, now: now)
     }

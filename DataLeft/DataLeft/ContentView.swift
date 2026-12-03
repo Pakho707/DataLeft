@@ -25,6 +25,11 @@ final class UsageModel {
         snapshot = store.calibrate(remainingBytes: DataFormat.bytes(fromGB: remainingGB))
         WidgetCenter.shared.reloadAllTimelines()
     }
+
+    func resetRate() {
+        snapshot = store.resetRate()
+        WidgetCenter.shared.reloadAllTimelines()
+    }
 }
 
 struct ContentView: View {
@@ -51,12 +56,12 @@ struct ContentView: View {
             .padding()
             .navigationTitle("Revolut eSIM")
             .sheet(item: $sheet) { kind in
-                PlanSetupView(kind: kind, snapshot: model.snapshot) { gb in
+                PlanSetupView(kind: kind, snapshot: model.snapshot, onSave: { gb in
                     switch kind {
                     case .newPlan: model.startNewPlan(gb: gb)
                     case .calibrate: model.calibrate(remainingGB: gb)
                     }
-                }
+                }, onResetRate: { model.resetRate() })
             }
         }
         // Real-time view: re-read the counters every second while the app is in the foreground.

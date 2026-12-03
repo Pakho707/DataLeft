@@ -83,8 +83,20 @@ struct UsageState: Equatable, Sendable {
     var lastCounters: [String: UInt32] = [:]
     var lastBootTime: TimeInterval = 0
     var lastUpdated: Date?
-    /// `left = plan - used - calibrationOffset`. Positive = we under-counted.
-    var calibrationOffset: Int64 = 0
+    // Calibration. Revolut's "used" is modelled as:
+    //   billedUsed = anchorBilledBytes + rateScale × (accumulatedBytes − anchorCountedBytes)
+    // i.e. the last value Revolut showed, plus what we counted since, corrected by the rate.
+    /// Our count at the last calibration (0 = plan start).
+    var anchorCountedBytes: Int64 = 0
+    /// Revolut's "used" (plan − remaining) at the last calibration (0 = plan start).
+    var anchorBilledBytes: Int64 = 0
+    /// Revolut-billed bytes per byte we count. Learned from calibrations, kept across plans,
+    /// because it reflects how the carrier counts (GB unit, rounding, free Revolut traffic).
+    var rateScale: Double = 1
+    /// First calibration of the current plan: the base the rate is measured from.
+    /// Using the first one (not the previous one) gives a longer span, so Revolut's
+    /// reporting delay matters less.
+    var rateBase: CalibrationPoint?
     /// Low-data thresholds (in % left) already notified for the current plan.
     var notifiedThresholds: Set<Int> = []
 
@@ -95,10 +107,26 @@ struct UsageState: Equatable, Sendable {
     /// would imply more than 2 GiB of traffic, the counter was reset instead (interface
     /// recreated, or a reboot that `kern.boottime` didn't reveal).
     static let maxPlausibleWrapDelta: UInt64 = 1 << 31
+    /// Both sides must have moved at least this much before a rate is learned,
+    /// otherwise rounding and Revolut's reporting delay dominate.
+    static let minBytesToLearnRate: Int64 = 200_000_000
+    /// Anything outside this range is a bad reading (e.g. Revolut not updated yet), not a rate.
+    static let rateRange: ClosedRange<Double> = 0.5...2
+
+    struct CalibrationPoint: Equatable, Sendable {
+        var countedBytes: Int64
+        var billedBytes: Int64
+    }
 
     var hasPlan: Bool { planStartDate != nil && planSizeBytes > 0 }
+    /// Raw bytes counted on the phone since the plan started.
     var usedBytes: Int64 { accumulatedBytes }
-    var leftBytes: Int64 { planSizeBytes - accumulatedBytes - calibrationOffset }
+    /// Estimate of what Revolut counts as used.
+    var billedUsedBytes: Int64 {
+        let countedSinceAnchor = Double(accumulatedBytes - anchorCountedBytes)
+        return anchorBilledBytes + Int64((countedSinceAnchor * rateScale).rounded())
+    }
+    var leftBytes: Int64 { planSizeBytes - billedUsedBytes }
 
     var fractionLeft: Double {
         guard planSizeBytes > 0 else { return 0 }
@@ -158,15 +186,46 @@ struct UsageState: Equatable, Sendable {
         accumulatedBytes = 0
         lastCounters = reading.counters
         lastBootTime = reading.bootTime
-        calibrationOffset = 0
+        anchorCountedBytes = 0
+        anchorBilledBytes = 0
+        rateBase = nil          // rateScale is kept: it's a property of the carrier
         notifiedThresholds = []
         lastUpdated = date
     }
 
-    /// "Calibrate": makes `leftBytes` equal the remaining amount shown in the Revolut app.
-    /// Call `advance` first so the offset is taken against an up-to-date count.
-    mutating func calibrate(remainingBytes: Int64) {
-        calibrationOffset = (planSizeBytes - accumulatedBytes) - remainingBytes
+    /// "Calibrate": makes `leftBytes` equal the remaining amount shown in the Revolut app,
+    /// and, from the second calibration of a plan on, learns how fast Revolut counts
+    /// compared to us. Call `advance` first so the anchor is an up-to-date count.
+    /// Returns true when a new rate was learned.
+    @discardableResult
+    mutating func calibrate(remainingBytes: Int64) -> Bool {
+        let billedUsed = planSizeBytes - remainingBytes
+        let point = CalibrationPoint(countedBytes: accumulatedBytes, billedBytes: billedUsed)
+        var learned = false
+
+        if let base = rateBase {
+            let counted = point.countedBytes - base.countedBytes
+            let billed = point.billedBytes - base.billedBytes
+            if counted >= Self.minBytesToLearnRate, billed >= Self.minBytesToLearnRate {
+                let rate = Double(billed) / Double(counted)
+                if Self.rateRange.contains(rate) {
+                    rateScale = rate
+                    learned = true
+                }
+            }
+        } else {
+            rateBase = point
+        }
+
+        anchorCountedBytes = point.countedBytes
+        anchorBilledBytes = point.billedBytes
+        return learned
+    }
+
+    /// Forget the learned rate (back to counting 1:1).
+    mutating func resetRate() {
+        rateScale = 1
+        rateBase = CalibrationPoint(countedBytes: anchorCountedBytes, billedBytes: anchorBilledBytes)
     }
 
     // MARK: Low-data notifications

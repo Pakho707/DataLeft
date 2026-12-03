@@ -10,6 +10,7 @@ struct PlanSetupView: View {
     let kind: PlanSheet
     let snapshot: UsageSnapshot
     let onSave: (Double) -> Void
+    var onResetRate: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
@@ -40,6 +41,10 @@ struct PlanSetupView: View {
                 } footer: {
                     Text(footer)
                 }
+
+                if kind == .calibrate {
+                    rateSection
+                }
             }
             .navigationTitle(kind == .newPlan ? "New plan" : "Calibrate")
             .navigationBarTitleDisplayMode(.inline)
@@ -57,7 +62,42 @@ struct PlanSetupView: View {
             }
             .onAppear { focused = true }
         }
-        .presentationDetents([.medium])
+        .presentationDetents(kind == .calibrate ? [.large] : [.medium])
+    }
+
+    // MARK: Speed correction
+
+    private var rateSection: some View {
+        Section {
+            LabeledContent("Revolut counts", value: rateText)
+            if snapshot.rateScale != 1, let onResetRate {
+                Button("Reset speed correction", role: .destructive) {
+                    onResetRate()
+                    dismiss()
+                }
+            }
+        } header: {
+            Text("Speed correction")
+        } footer: {
+            Text(rateFooter + " Revolut can lag a few hours behind: calibrate when you haven’t used data for a while.")
+        }
+    }
+
+    private var rateText: String {
+        "×" + snapshot.rateScale.formatted(.number.precision(.fractionLength(2)))
+    }
+
+    private var rateFooter: String {
+        guard let counted = snapshot.countedSinceRateBase else {
+            return "Calibrate now, then again after using at least \(DataFormat.amount(UsageState.minBytesToLearnRate)): DataLeft will learn how fast Revolut counts compared to this iPhone."
+        }
+        let missing = UsageState.minBytesToLearnRate - counted
+        if missing > 0 {
+            return "Calibrate again after about \(DataFormat.amount(missing)) more to learn how fast Revolut counts."
+        }
+        return snapshot.rateScale == 1
+            ? "Enough data used: calibrating now will learn how fast Revolut counts."
+            : "Learned from your calibrations. Each new calibration refines it."
     }
 
     private var placeholder: String {

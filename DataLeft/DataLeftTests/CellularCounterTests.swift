@@ -141,7 +141,9 @@ struct CellularCounterTests {
 
         state.startPlan(sizeBytes: 3 * gb, reading: reading(["pdp_ip0.in": 9_000, "pdp_ip0.out": 0]), at: t0)
         #expect(state.usedBytes == 0)
-        #expect(state.calibrationOffset == 0)
+        #expect(state.anchorCountedBytes == 0)
+        #expect(state.anchorBilledBytes == 0)
+        #expect(state.rateBase == nil)
         #expect(state.notifiedThresholds.isEmpty)
         #expect(state.leftBytes == 3 * gb)
 
@@ -159,11 +161,115 @@ struct CellularCounterTests {
         // Revolut says 8.2 GB (it doesn't charge for its own app's traffic).
         state.calibrate(remainingBytes: 8_200_000_000)
         #expect(state.leftBytes == 8_200_000_000)
-        #expect(state.calibrationOffset == -200_000_000)
+        #expect(state.anchorBilledBytes == 1_800_000_000)
+        #expect(state.rateScale == 1)               // one calibration: offset only
 
         // Further usage still subtracts normally.
         state.advance(with: reading(["pdp_ip0.in": 2_100_000_000, "pdp_ip0.out": 0]), at: t0)
         #expect(state.leftBytes == 8_100_000_000)
+    }
+
+    // MARK: Rate learning
+
+    /// Moves the counted total of a fresh `plan(in: 0, out: 0)` to `bytes`.
+    func count(_ state: inout UsageState, to bytes: UInt32) {
+        state.advance(with: reading(["pdp_ip0.in": bytes, "pdp_ip0.out": 0]), at: t0)
+    }
+
+    @Test func secondCalibrationLearnsRevolutRate() {
+        var state = plan(in: 0, out: 0)
+        count(&state, to: 1_000_000_000)
+        state.calibrate(remainingBytes: 9_000_000_000)            // base: billed 1 GB
+        count(&state, to: 2_000_000_000)
+        #expect(state.leftBytes == 8_000_000_000)                 // still 1:1
+
+        // Revolut counted 1.07 GB for the 1 GB this iPhone counted.
+        let learned = state.calibrate(remainingBytes: 7_930_000_000)
+        #expect(learned)
+        #expect(state.rateScale == 1.07)
+        #expect(state.leftBytes == 7_930_000_000)
+
+        // From now on, every counted GB costs 1.07 GB.
+        count(&state, to: 3_000_000_000)
+        #expect(state.leftBytes == 6_860_000_000)
+    }
+
+    @Test func rateUsesFirstCalibrationOfPlanAsBase() {
+        var state = plan(in: 0, out: 0)
+        count(&state, to: 1_000_000_000)
+        state.calibrate(remainingBytes: 10 * gb - 1_100_000_000)  // base
+        count(&state, to: 2_000_000_000)
+        state.calibrate(remainingBytes: 10 * gb - 2_200_000_000)
+        #expect(state.rateScale == 1.1)
+        count(&state, to: 3_000_000_000)
+        state.calibrate(remainingBytes: 10 * gb - 3_400_000_000)
+        #expect(state.rateScale == 1.15)                          // (3.4−1.1)/(3−1), not 1.2/1
+    }
+
+    @Test func rateNotLearnedFromTooLittleUsage() {
+        var state = plan(in: 0, out: 0)
+        count(&state, to: 1_000_000_000)
+        state.calibrate(remainingBytes: 9_000_000_000)
+        count(&state, to: 1_100_000_000)                          // only 100 MB since
+        #expect(state.calibrate(remainingBytes: 8_850_000_000) == false)
+        #expect(state.rateScale == 1)
+        #expect(state.leftBytes == 8_850_000_000)                 // offset still applied
+    }
+
+    @Test func implausibleRateIsIgnored() {
+        // Revolut hasn't caught up yet: 1 GB counted, only 300 MB billed.
+        var state = plan(in: 0, out: 0)
+        count(&state, to: 1_000_000_000)
+        state.calibrate(remainingBytes: 9_000_000_000)
+        count(&state, to: 2_000_000_000)
+        #expect(state.calibrate(remainingBytes: 8_700_000_000) == false)
+        #expect(state.rateScale == 1)
+    }
+
+    @Test func rateIsKeptForNextPlanAndCanBeReset() {
+        var state = plan(in: 0, out: 0)
+        count(&state, to: 1_000_000_000)
+        state.calibrate(remainingBytes: 9_000_000_000)
+        count(&state, to: 2_000_000_000)
+        state.calibrate(remainingBytes: 7_930_000_000)
+
+        state.startPlan(sizeBytes: 5 * gb, reading: reading(["pdp_ip0.in": 0, "pdp_ip0.out": 0]), at: t0)
+        #expect(state.rateScale == 1.07)
+        count(&state, to: 1_000_000_000)
+        #expect(state.leftBytes == 5 * gb - 1_070_000_000)
+
+        state.resetRate()
+        #expect(state.rateScale == 1)
+        #expect(state.leftBytes == 5 * gb - 1_000_000_000)
+    }
+
+    @Test func storeMigratesV1OffsetAndPersistsRate() throws {
+        let suite = "DataLeftTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // What version 1 saved: left = plan − used − calibrationOffset.
+        defaults.set(10 * Int(gb), forKey: "planSizeBytes")
+        defaults.set(t0, forKey: "planStartDate")
+        defaults.set(2_000_000_000, forKey: "accumulatedBytes")
+        defaults.set(["pdp_ip0.in": 2_000_000_000, "pdp_ip0.out": 0], forKey: "lastRawCounters")
+        defaults.set(boot1, forKey: "lastBootTime")
+        defaults.set(-200_000_000, forKey: "calibrationOffset")
+
+        let store = UsageStore(defaults: defaults, notify: false)
+        #expect(store.load().leftBytes == 8_200_000_000)
+
+        // Learn a rate through the store, then reopen.
+        store.calibrate(remainingBytes: 8_200_000_000, reading: reading(["pdp_ip0.in": 2_000_000_000, "pdp_ip0.out": 0]), now: t0)
+        let snapshot = store.calibrate(remainingBytes: 6_950_000_000,
+                                       reading: reading(["pdp_ip0.in": 3_000_000_000, "pdp_ip0.out": 0]), now: t0)
+        #expect(snapshot.rateScale == 1.25)
+        #expect(defaults.object(forKey: "calibrationOffset") == nil)
+
+        let reopened = UsageStore(defaults: defaults, notify: false).load()
+        #expect(reopened.rateScale == 1.25)
+        #expect(reopened.rateBase == .init(countedBytes: 2_000_000_000, billedBytes: 1_800_000_000))
+        #expect(reopened.leftBytes == 6_950_000_000)
     }
 
     @Test func fractionAndLevel() {
